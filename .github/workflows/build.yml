@@ -98,40 +98,53 @@ jobs:
             [ "$digest" = "$expected" ] || { echo "::error::签名不符"; exit 1; }
           done
 
-      - name: 上传 APK 到源仓库 Release
+      - name: 生成更新说明并 AES 加密
         shell: bash
         env:
-          GH_TOKEN: ${{ secrets.CI_PAT }}
-          SOURCE_REPO: ${{ github.event.client_payload.source_repo }}
+          ENCRYPTION_PASSWORD: ${{ secrets.ENCRYPTION_PASSWORD }}
+          IV: ${{ secrets.IV }}
           SOURCE_RUN: ${{ github.event.client_payload.source_run }}
-          SOURCE_REF: ${{ github.event.client_payload.source_ref }}
-          SOURCE_SHA: ${{ github.event.client_payload.source_sha }}
+        run: |
+          set -eo pipefail
+          if [ -z "$ENCRYPTION_PASSWORD" ] || [ -z "$IV" ]; then
+            echo "::error::B 仓库缺 ENCRYPTION_PASSWORD / IV secret"
+            exit 1
+          fi
+          mkdir -p dist
+          shopt -s globstar nullglob
+          cp app/build/outputs/apk/**/*.apk dist/
+          BASE=$(grep -E '^[[:space:]]*versionCode[[:space:]]+[0-9]+' app/build.gradle | head -1 | awk '{print $2}')
+          if [ -z "$BASE" ]; then echo "::error::读不到 versionCode"; exit 1; fi
+          CODE=$((BASE + SOURCE_RUN))
+          TAG="ci-${SOURCE_RUN}"
+          SUBJECT=$(git log -1 --pretty=%s)
+          TIME=$(TZ=Asia/Shanghai date "+%Y-%m-%d %H:%M:%S")
+          DESC="${SUBJECT}"$'\n'"${TIME} · 远程构建 run ${SOURCE_RUN}"
+          jq -n --arg name "$TAG" --arg desc "$DESC" --argjson code "$CODE" \
+            '{name: $name, desc: $desc, code: $code}' > dist/leanback.json
+          cat dist/leanback.json
+          for f in dist/*.apk dist/*.json; do
+            openssl aes-128-cbc -K "$ENCRYPTION_PASSWORD" -iv "$IV" -in "$f" -out "$f.aes"
+          done
+          ls -lh dist/*.aes
+
+      - name: 推送到 barn（tvmovie 分支）
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.CI_PAT }}          # ← 合并后唯一改动：ACCESS_TOKEN → CI_PAT
+          SOURCE_RUN: ${{ github.event.client_payload.source_run }}
         run: |
           set -eo pipefail
           TAG="ci-${SOURCE_RUN}"
-          TITLE="${TAG} · ${SOURCE_REF} · ${SOURCE_SHA:0:8}"
-          NOTES="远程构建：${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
-          if ! gh release view "$TAG" --repo "$SOURCE_REPO" >/dev/null 2>&1; then
-            gh release create "$TAG" --repo "$SOURCE_REPO" --target "$SOURCE_SHA" \
-              --title "$TITLE" --notes "$NOTES" || true
-          fi
-          for i in $(seq 1 30); do
-            gh release view "$TAG" --repo "$SOURCE_REPO" >/dev/null 2>&1 && break
-            sleep 1
-          done
-          shopt -s globstar nullglob
-          gh release upload "$TAG" --repo "$SOURCE_REPO" --clobber app/build/outputs/apk/**/*.apk
-
-      - name: 通知源仓库编译完成
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.CI_PAT }}
-          SOURCE_REPO: ${{ github.event.client_payload.source_repo }}
-          SOURCE_RUN: ${{ github.event.client_payload.source_run }}
-        run: |
-          gh api "repos/${SOURCE_REPO}/dispatches" --method POST --input - <<EOF
-          {
-            "event_type": "build-done",
-            "client_payload": { "source_run": "${SOURCE_RUN}" }
-          }
-          EOF
+          git clone --depth 1 --branch tvmovie --single-branch \
+            "https://luyiwind:${GH_TOKEN}@github.com/luyiwind/barn.git" barn
+          mkdir -p barn/apk
+          rm -f barn/apk/*
+          cp dist/*.aes barn/apk/
+          cd barn
+          git config user.name "release"
+          git config user.email "release@local"
+          git add -A
+          git commit -m "${TAG} 更新说明与 leanback 双 ABI 安装包（AES 加密）" \
+            || echo "内容与上一轮相同，无需推送"
+          git push -f origin tvmovie
