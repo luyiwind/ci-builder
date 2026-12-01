@@ -1,0 +1,137 @@
+name: Build Leanback
+
+on:
+  repository_dispatch:
+    types: [build-leanback]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    concurrency:
+      group: remote-${{ github.event.client_payload.source_repo }}-${{ github.event.client_payload.source_ref }}
+      cancel-in-progress: true
+    steps:
+      - name: Checkout 源仓库指定 commit
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ github.event.client_payload.source_repo }}
+          ref: ${{ github.event.client_payload.source_sha }}
+          token: ${{ secrets.CI_PAT }}
+          fetch-depth: 1
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Python 3.10（Chaquopy 宿主要求）
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.10'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-read-only: false
+
+      - name: 安装 compileSdk 37 平台
+        shell: bash
+        run: |
+          set -e
+          SDKMGR="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMGR" --licenses > /dev/null || true
+          "$SDKMGR" "platforms;android-37.0" "build-tools;37.0.0" "platform-tools"
+          if [ ! -e "$ANDROID_HOME/platforms/android-37" ]; then
+            ln -s android-37.0 "$ANDROID_HOME/platforms/android-37"
+          fi
+
+      - name: 生成 local.properties + 签名密钥
+        shell: bash
+        env:
+          SIGNING_KEY_B64: ${{ secrets.SIGNING_KEY }}
+          SECRET_ALIAS: ${{ secrets.ALIAS }}
+          SECRET_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -e
+          if [ -z "$SIGNING_KEY_B64" ]; then
+            echo "::error::B 仓库缺少 SIGNING_KEY secret"
+            exit 1
+          fi
+          printf '%s' "$SIGNING_KEY_B64" | base64 -d > ci.keystore
+          keytool -list -keystore ci.keystore -storepass "$SECRET_KEY_PASSWORD" -alias "$SECRET_ALIAS" > /dev/null
+          cat > local.properties <<EOF
+          sdk.dir=$ANDROID_HOME
+          storeFile=$GITHUB_WORKSPACE/ci.keystore
+          keyAlias=$SECRET_ALIAS
+          keyPassword=$SECRET_KEY_PASSWORD
+          storePassword=$SECRET_KEY_PASSWORD
+          EOF
+
+      - name: 检查 media3 lib-*.aar
+        shell: bash
+        run: |
+          n=$(find app/libs -maxdepth 1 -type f -name 'lib-*.aar' | wc -l)
+          echo "lib-*.aar 数量: $n"
+          [ "$n" -gt 0 ] || echo "::warning title=缺少 media3 库::资源链接阶段会报 attr/resize_mode not found"
+
+      - name: 编译 leanback release（两个 ABI）
+        run: ./gradlew :app:assembleLeanbackArm64_v8aRelease :app:assembleLeanbackArmeabi_v7aRelease -PskipLint --stacktrace --continue
+
+      - name: 校验 release APK 签名
+        shell: bash
+        run: |
+          set -eo pipefail
+          expected="0E117EEF3482C67C9EBC680ACCACCC68F3BE522E4061AAA7499C392241F94AE6"
+          apksigner=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | tail -1)
+          shopt -s globstar nullglob
+          apks=(app/build/outputs/apk/**/*.apk)
+          if [ ${#apks[@]} -eq 0 ]; then echo "::error::没有 APK 可校验"; exit 1; fi
+          for apk in "${apks[@]}"; do
+            digest=$("$apksigner" verify --print-certs "$apk" | awk '/certificate SHA-256 digest/{print $NF; exit}')
+            digest=$(printf '%s' "$digest" | tr -d ':' | tr 'a-f' 'A-F')
+            echo "$(basename "$apk") -> $digest"
+            [ "$digest" = "$expected" ] || { echo "::error::签名不符"; exit 1; }
+          done
+
+      - name: 上传 APK 到源仓库 Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.CI_PAT }}
+          SOURCE_REPO: ${{ github.event.client_payload.source_repo }}
+          SOURCE_RUN: ${{ github.event.client_payload.source_run }}
+          SOURCE_REF: ${{ github.event.client_payload.source_ref }}
+          SOURCE_SHA: ${{ github.event.client_payload.source_sha }}
+        run: |
+          set -eo pipefail
+          TAG="ci-${SOURCE_RUN}"
+          TITLE="${TAG} · ${SOURCE_REF} · ${SOURCE_SHA:0:8}"
+          NOTES="远程构建：${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          if ! gh release view "$TAG" --repo "$SOURCE_REPO" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "$SOURCE_REPO" --target "$SOURCE_SHA" \
+              --title "$TITLE" --notes "$NOTES" || true
+          fi
+          for i in $(seq 1 30); do
+            gh release view "$TAG" --repo "$SOURCE_REPO" >/dev/null 2>&1 && break
+            sleep 1
+          done
+          shopt -s globstar nullglob
+          gh release upload "$TAG" --repo "$SOURCE_REPO" --clobber app/build/outputs/apk/**/*.apk
+
+      - name: 通知源仓库编译完成
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.CI_PAT }}
+          SOURCE_REPO: ${{ github.event.client_payload.source_repo }}
+          SOURCE_RUN: ${{ github.event.client_payload.source_run }}
+        run: |
+          gh api "repos/${SOURCE_REPO}/dispatches" --method POST --input - <<EOF
+          {
+            "event_type": "build-done",
+            "client_payload": { "source_run": "${SOURCE_RUN}" }
+          }
+          EOF
