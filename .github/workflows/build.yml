@@ -98,6 +98,30 @@ jobs:
             [ "$digest" = "$expected" ] || { echo "::error::签名不符"; exit 1; }
           done
 
+      - name: 上传 APK 到源仓库 Release（记录构建号 + APK 存档）
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.CI_PAT }}
+          SOURCE_REPO: ${{ github.event.client_payload.source_repo }}
+          SOURCE_RUN: ${{ github.event.client_payload.source_run }}
+          SOURCE_REF: ${{ github.event.client_payload.source_ref }}
+          SOURCE_SHA: ${{ github.event.client_payload.source_sha }}
+        run: |
+          set -eo pipefail
+          TAG="ci-${SOURCE_RUN}"
+          TITLE="${TAG} · ${SOURCE_REF} · ${SOURCE_SHA:0:8}"
+          NOTES="远程构建：${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          if ! gh release view "$TAG" --repo "$SOURCE_REPO" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "$SOURCE_REPO" --target "$SOURCE_SHA" \
+              --title "$TITLE" --notes "$NOTES" || true
+          fi
+          for i in $(seq 1 30); do
+            gh release view "$TAG" --repo "$SOURCE_REPO" >/dev/null 2>&1 && break
+            sleep 1
+          done
+          shopt -s globstar nullglob
+          gh release upload "$TAG" --repo "$SOURCE_REPO" --clobber app/build/outputs/apk/**/*.apk
+
       - name: 生成更新说明并 AES 加密
         shell: bash
         env:
