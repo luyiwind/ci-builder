@@ -1,0 +1,208 @@
+# 远程构建 AAB（Hourglass）—— 由私有仓库 luyiwind/Hourglass-Flutter 通过
+# repository_dispatch（event_type=hg-release）触发。
+#
+# 为什么放这个公开仓库：public repo 的 standard runner 不限额，而 Hourglass 一次
+# AAB 构建要 20~40 分钟，私有仓库的 2000 分钟/月很容易被吃光。
+#
+# 安全口径（别破坏这三条）：
+#   1. 只用 repository_dispatch 触发 —— 该 API 需要仓库写权限，外人触发不了。
+#      绝对不要给它加 pull_request / pull_request_target / workflow_run：
+#      后两者会「带着 secret 跑别人的代码」，等于把 CI_PAT 和签名密钥白送。
+#   2. 产物只推到**私有源仓库**的 Release，任何情况下不用 upload-artifact
+#      —— public repo 的 artifact 谁都能下载，AAB / mapping / symbols 一公开等于
+#      把混淆白送。
+#   3. Play 服务账号密钥不进这个仓库。构建到这里为止，上传 Play 由私有仓库
+#      （收到 hg-upload 回调后）自己做。
+#
+# 需要的 secrets（都在本仓库 Settings → Secrets）：
+#   CI_PAT            fine-grained PAT，对 Hourglass-Flutter 有 contents: write
+#   HG_KEYSTORE_B64   android/app/key.jks 的 base64
+#   HG_KEY_ALIAS      SiteFlare
+#   HG_KEY_PASSWORD   上传密钥口令（store/key 同一个）
+
+name: Release Hourglass
+
+on:
+  repository_dispatch:
+    types: [hg-release]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: AAB release
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    # 同一分支的两次发版不并行（发版不能互相打断）；用 source_ref 分组，
+    # 与 TvMovie 的 build-leanback 各走各的，不会互相取消。
+    concurrency:
+      group: hg-release-${{ github.event.client_payload.source_ref }}
+      cancel-in-progress: false
+    env:
+      SOURCE_REPO: ${{ github.event.client_payload.source_repo }}
+      SOURCE_SHA: ${{ github.event.client_payload.source_sha }}
+      SOURCE_REF: ${{ github.event.client_payload.source_ref }}
+      VN: ${{ github.event.client_payload.version_name }}
+      VC: ${{ github.event.client_payload.version_code }}
+      PROJECT_ROOT: hourglass_flutter
+
+    steps:
+      - name: 🧾 校验 payload
+        shell: bash
+        run: |
+          set -e
+          for v in SOURCE_REPO SOURCE_SHA VN VC; do
+            [ -n "${!v}" ] || { echo "::error::payload 缺少 $v"; exit 1; }
+          done
+          echo "源仓库 : $SOURCE_REPO"
+          echo "commit : $SOURCE_SHA"
+          echo "版本   : $VN ($VC)"
+
+      - name: 📦 Checkout 私有源仓库
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ env.SOURCE_SHA }}
+          token: ${{ secrets.CI_PAT }}
+          fetch-depth: 0
+
+      # Flutter 的 AAB 构建中途会 ENOSPC（hosted runner 根分区约 14G 可用），
+      # 只删与本构建无关的预装件，不动 Android SDK / hostedtoolcache 里的 JDK 和 Flutter。
+      - name: 🧹 腾磁盘
+        shell: bash
+        run: |
+          echo "== before =="; df -h / | tail -1
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL*
+          sudo docker system prune -af >/dev/null 2>&1 || true
+          sudo apt-get clean >/dev/null 2>&1 || true
+          echo "== after =="; df -h / | tail -1
+
+      - name: ☕ Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      # ⚠️ 钉死 3.38.5：更新的 stable 要求 Gradle >= 9.3.1，而项目 wrapper 仍是 8.14。
+      # 升 Flutter 必须连带升 Gradle + AGP，是独立的一件事，不能夹在发版里。
+      - name: 🐦 Set up Flutter 3.38.5
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: 3.38.5
+          channel: stable
+          cache: true
+
+      - name: ♻️ Cache Pub & Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.pub-cache
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-hg-pub-${{ hashFiles('hourglass_flutter/pubspec.yaml') }}-${{ hashFiles('hourglass_flutter/android/gradle/wrapper/gradle-wrapper.properties') }}
+
+      - name: 🔑 写入上传密钥
+        shell: bash
+        env:
+          KS_B64: ${{ secrets.HG_KEYSTORE_B64 }}
+          ALIAS: ${{ secrets.HG_KEY_ALIAS }}
+          KEY_PW: ${{ secrets.HG_KEY_PASSWORD }}
+        run: |
+          set -e
+          for v in KS_B64 ALIAS KEY_PW; do
+            [ -n "${!v}" ] || { echo "::error::缺少 secret $v"; exit 1; }
+          done
+          cd "$PROJECT_ROOT"
+          mkdir -p android/app
+          printf '%s' "$KS_B64" | base64 -d > android/app/key.jks
+          chmod 600 android/app/key.jks
+          # build.gradle.kts 用 file() 相对 app 模块解析，所以写裸文件名
+          cat > android/key.properties <<EOF
+          storeFile=key.jks
+          storePassword=$KEY_PW
+          keyAlias=$ALIAS
+          keyPassword=$KEY_PW
+          EOF
+          keytool -list -keystore android/app/key.jks -storepass "$KEY_PW" -alias "$ALIAS" >/dev/null
+          echo "✅ 密钥可用：$ALIAS"
+
+      - name: 📥 flutter pub get
+        working-directory: ${{ env.PROJECT_ROOT }}
+        run: flutter pub get
+
+      - name: 🛠️ Build AAB
+        working-directory: ${{ env.PROJECT_ROOT }}
+        run: |
+          set -e
+          flutter build appbundle --release \
+            --no-tree-shake-icons \
+            --obfuscate \
+            --split-debug-info=build/app/outputs/symbols \
+            --build-number="$VC"
+
+      # AAB 是 JAR 签名，用 keytool -printcert -jarfile 取指纹比对。
+      # 传错密钥（比如用了 TVBox 那把）时 Play 会拒收，早点红比传到一半失败好。
+      - name: 🔐 校验 AAB 签名
+        shell: bash
+        run: |
+          set -eo pipefail
+          EXPECTED="C7D3C13FD03DEC2FC724DEA1EC33ADEDA246276CD8C3E546306FB1B88FEB8373"
+          AAB=$(find "$PROJECT_ROOT/build/app/outputs/bundle" -name '*.aab' | head -1)
+          [ -n "$AAB" ] || { echo "::error::没有 AAB 产物"; exit 1; }
+          DIGEST=$("$JAVA_HOME/bin/keytool" -printcert -jarfile "$AAB" 2>/dev/null \
+                   | awk '/SHA256:/{print $2; exit}' | tr -d ':' | tr 'a-f' 'A-F')
+          [ -n "$DIGEST" ] || { echo "::error::AAB 未签名"; exit 1; }
+          echo "签名指纹: $DIGEST"
+          [ "$DIGEST" = "$EXPECTED" ] || { echo "::error::签名指纹不符（期望 $EXPECTED）"; exit 1; }
+          echo "✅ 签名校验通过: $AAB"
+
+      - name: 📦 打包产物
+        shell: bash
+        run: |
+          set -eo pipefail
+          BASE="${VN}-${VC}"
+          mkdir -p dist
+          AAB=$(find "$PROJECT_ROOT/build/app/outputs/bundle" -name '*.aab' | head -1)
+          cp "$AAB" "dist/hourglass-${BASE}.aab"
+          # symbols + mapping 一起打（与原有发版产物同名同结构，便于归档）
+          zip -qr "dist/hourglass-symbols-${BASE}.zip" \
+            "$PROJECT_ROOT/build/app/outputs/symbols"
+          if [ -d "$PROJECT_ROOT/build/app/outputs/mapping/release" ]; then
+            zip -qr "dist/hourglass-symbols-${BASE}.zip" \
+              "$PROJECT_ROOT/build/app/outputs/mapping/release"
+          fi
+          ls -lh dist/
+
+      # 草稿 Release：私有仓库里没人看得见，等 Play 上传成功后再由私有仓库 side
+      # 把它 publish。这样「上传失败」不会留一个假的正式发版记录。
+      - name: 🚀 推草稿 Release 到私有仓库
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.CI_PAT }}
+          GITHUB_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -eo pipefail
+          TAG="v${VN}-build${VC}"
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+          gh release view "$TAG" --repo "$SOURCE_REPO" >/dev/null 2>&1 && \
+            gh release delete "$TAG" --repo "$SOURCE_REPO" --yes --cleanup-tag || true
+          gh release create "$TAG" --repo "$SOURCE_REPO" --target "$SOURCE_SHA" \
+            --draft --title "${VN} (${VC})" \
+            --notes "远程构建（草稿，尚未上传 Play）：${GITHUB_RUN_URL}"
+          gh release upload "$TAG" dist/* --repo "$SOURCE_REPO" --clobber
+          echo "✅ 已推 ${TAG}"
+
+      - name: 🔔 回调私有仓库（触发 Play 上传）
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.CI_PAT }}
+        run: |
+          set -eo pipefail
+          gh api "repos/$SOURCE_REPO/dispatches" --method POST \
+            -f event_type=hg-upload \
+            -f client_payload[tag]="v${VN}-build${VC}" \
+            -f client_payload[version_name]="$VN" \
+            -f client_payload[version_code]="$VC" \
+            -f client_payload[source_sha]="$SOURCE_SHA" >/dev/null
+          echo "✅ 已回调 $SOURCE_REPO，等待 Play 上传"
