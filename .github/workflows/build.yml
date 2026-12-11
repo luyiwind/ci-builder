@@ -56,6 +56,9 @@ jobs:
           SIGNING_KEY_B64: ${{ secrets.SIGNING_KEY }}
           SECRET_ALIAS: ${{ secrets.ALIAS }}
           SECRET_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          # 源仓库 app/build.gradle 会读这个键生成 BuildConfig.TRAKT_CLIENT_ID；
+          # 源仓库 CI 只是触发构建，实际打包在这里，所以变量要在这个仓库配置。
+          TRAKT_CLIENT_ID: ${{ vars.TRAKT_CLIENT_ID || secrets.TRAKT_CLIENT_ID }}
         run: |
           set -e
           if [ -z "$SIGNING_KEY_B64" ]; then
@@ -71,6 +74,11 @@ jobs:
           keyPassword=$SECRET_KEY_PASSWORD
           storePassword=$SECRET_KEY_PASSWORD
           EOF
+          if [ -n "$TRAKT_CLIENT_ID" ]; then
+            echo "traktClientId=$TRAKT_CLIENT_ID" >> local.properties
+          else
+            echo "::warning title=未配置 Trakt Client ID::仓库变量 TRAKT_CLIENT_ID 为空，日历的 Trakt 源需要用户自己填。"
+          fi
 
       - name: 检查 media3 lib-*.aar
         shell: bash
