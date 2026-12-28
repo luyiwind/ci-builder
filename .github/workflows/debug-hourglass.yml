@@ -1,0 +1,72 @@
+# Hourglass [debug]/[build] APK 构建（公开仓库跑，源码经 CI_PAT 拉私有仓库）。
+# 安全口径同 release-hourglass.yml：只用 repository_dispatch，
+# 不加 pull_request/pull_request_target/workflow_run，Play 密钥不进本仓库。
+# 产物不上传：只验证能编译，APK 随 runner 销毁，避免公开仓库泄露。
+name: Hourglass Debug APK
+
+on:
+  repository_dispatch:
+    types: [hg-debug]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: 📦 Checkout 私有仓库
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.event.client_payload.source_repo }}
+          ref: ${{ github.event.client_payload.source_sha }}
+          token: ${{ secrets.CI_PAT }}
+          fetch-depth: 1
+
+      - name: 🧹 Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL*
+          sudo docker system prune -af >/dev/null 2>&1 || true
+
+      - name: ☕ Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: 🐦 Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: 3.38.5
+          channel: stable
+
+      - name: 🔑 Prepare keystore & key.properties
+        working-directory: hourglass_flutter
+        env:
+          KS_B64: ${{ secrets.KEYSTORE_BASE64 }}
+          KS_PW: ${{ secrets.KEYSTORE_PASSWORD }}
+          ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PW: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -e
+          [ -n "$KS_B64" ] || { echo "::error::缺少 KEYSTORE_BASE64"; exit 1; }
+          echo "$KS_B64" | base64 -d > android/app/keystore.jks
+          chmod 600 android/app/keystore.jks
+          cat > android/key.properties <<EOF2
+          storeFile=keystore.jks
+          storePassword=$KS_PW
+          keyAlias=$ALIAS
+          keyPassword=$KEY_PW
+          EOF2
+
+      - name: 🛠️ Build APK
+        working-directory: hourglass_flutter
+        run: |
+          flutter pub get
+          flutter build apk --${{ github.event.client_payload.mode }} --split-per-abi --no-tree-shake-icons
+
+      - name: ✅ 编译结果
+        run: |
+          ls -lh hourglass_flutter/build/app/outputs/flutter-apk/
+          echo "### ✅ ${{ github.event.client_payload.mode }} APK 编译成功 @ ${{ github.event.client_payload.source_sha }}" >> "$GITHUB_STEP_SUMMARY"
